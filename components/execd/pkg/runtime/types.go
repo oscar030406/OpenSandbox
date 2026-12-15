@@ -105,7 +105,9 @@ type bashSession struct {
 	mu      sync.Mutex
 	started bool
 	env     map[string]string
-	cwd     string
+	// unset holds inherited variables the session removed.
+	unset []string
+	cwd   string
 
 	// runPids holds the process group leader (bash) of each active run. Runs may
 	// overlap, so each run adds its pid after cmd.Start() and removes it when

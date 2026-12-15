@@ -239,6 +239,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	}
 
 	envSnapshot := copyEnvMap(s.env)
+	unset := s.unset
 
 	cwd := s.cwd
 	if request.Cwd != "" {
@@ -266,7 +267,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
+	script := buildWrappedScript(request.Code, envSnapshot, unset, cwd)
 	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
 	if err != nil {
 		return fmt.Errorf("create script file: %w", err)
@@ -421,6 +422,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	s.mu.Lock()
 	if len(updatedEnv) > 0 {
 		s.env = updatedEnv
+		s.unset = missingInheritedVars(envLines)
 	}
 	if pwdLine != "" {
 		s.cwd = pwdLine
@@ -548,8 +550,12 @@ func killProcessGroupOnDone(ctx context.Context, pid int) (stop func()) {
 	return func() { close(done) }
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, unset []string, cwd string) string {
 	var b strings.Builder
+
+	for _, k := range unset {
+		b.WriteString("unset " + k + "\n")
+	}
 
 	keys := make([]string, 0, len(env))
 	for k := range env {
@@ -613,6 +619,32 @@ func parseExportDump(lines []string) map[string]string {
 		env[k] = v
 	}
 	return env
+}
+
+// missingInheritedVars returns the variables of execd's own environment that the
+// finished run no longer exports. Every run's shell inherits them again, so the
+// next script has to unset them.
+func missingInheritedVars(dump []string) []string {
+	exported := make(map[string]bool, len(dump))
+	for _, line := range dump {
+		rest, ok := strings.CutPrefix(line, "export ")
+		if !ok {
+			// bash: declare -x NAME, or other attributes such as -rx.
+			if rest, ok = strings.CutPrefix(line, "declare -"); !ok {
+				continue
+			}
+			_, rest, _ = strings.Cut(rest, " ")
+		}
+		name, _, _ := strings.Cut(rest, "=")
+		exported[name] = true
+	}
+	var missing []string
+	for _, kv := range os.Environ() {
+		if k, _, ok := splitEnvPair(kv); ok && !exported[k] {
+			missing = append(missing, k)
+		}
+	}
+	return missing
 }
 
 func parseExportLine(line string) (string, string, bool) {

@@ -1366,3 +1366,42 @@ func TestScanLineFragments_DoesNotSplitRune(t *testing.T) {
 	require.Len(t, fragments[0].text, maxScanLineBytes-1)
 	require.Equal(t, long, fragments[0].text+fragments[1].text)
 }
+
+// Each run's shell inherits execd's environment again, so a variable that the
+// session has unset must not come back.
+func TestBashSession_UnsetInheritedVarPersists(t *testing.T) {
+	requireBash(t)
+	t.Setenv("OSB_INHERITED", "from-execd")
+	// Not persisted, because it is too long. It must not count as unset.
+	t.Setenv("OSB_BIG", strings.Repeat("a", maxPersistedEnvValueSize+1))
+	// Not a shell identifier, so bash neither exports nor unsets it.
+	t.Setenv("osb.dotted", "x")
+
+	c := NewController("", "")
+	id, err := c.CreateBashSession(&CreateContextRequest{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.DeleteBashSession(id) })
+	run := func(code string) string {
+		var out strings.Builder
+		require.NoError(t, c.RunInBashSession(context.Background(), &ExecuteCodeRequest{
+			Context: id,
+			Code:    code,
+			Timeout: 10 * time.Second,
+			Hooks: ExecuteResultHook{
+				OnExecuteStdout: func(s string) { out.WriteString(s) },
+				OnExecuteStderr: func(s string) { out.WriteString("stderr: " + s) },
+				OnExecuteError:  func(e *execute.ErrorOutput) { t.Errorf("run failed: %+v", e) },
+			},
+		}))
+		return strings.TrimSpace(out.String())
+	}
+	show := `echo "${OSB_INHERITED-unset} ${#OSB_BIG}"`
+	big := fmt.Sprintf(" %d", maxPersistedEnvValueSize+1)
+
+	require.Equal(t, "from-execd"+big, run(show))
+	require.Empty(t, run("unset OSB_INHERITED"))
+	require.Equal(t, "unset"+big, run(show))
+	require.Equal(t, "unset"+big, run(show), "it must stay unset in later runs")
+	require.Empty(t, run("export OSB_INHERITED=again"))
+	require.Equal(t, "again"+big, run(show))
+}
